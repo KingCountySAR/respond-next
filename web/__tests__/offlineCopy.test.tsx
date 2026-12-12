@@ -43,16 +43,23 @@ describe('the offline copy', () => {
     server.net.cut(1); // the first app rendered is client 1
     const label = await screen.findByLabelText(/^As of/);
     expect(label.textContent).toMatch(/\d:\d\d/);
-    expect(label.closest('[title]')?.getAttribute('title')).toMatch(/^Offline\. Showing what was known at /);
+    expect(label.closest('[title]')?.getAttribute('title')).toMatch(/^Offline\. Showing what was known at \d/);
   });
 });
 
 describe('syncedLabel', () => {
   const at = new Date(2026, 11, 12, 14, 32).getTime();
-  it('is the time on the same day', () => {
-    expect(syncedLabel(at, new Date(2026, 11, 12, 18, 0).getTime())).toMatch(/^2:32|^14:32/);
+  const later = (hours: number) => at + hours * 60 * 60 * 1000;
+  it('is the time for the last 12 hours, even across midnight', () => {
+    expect(syncedLabel(at, later(3)).text).toMatch(/^(2:32|14:32)/);
+    expect(syncedLabel(at, later(11.9)).phrase).toMatch(/^at (2:32|14:32)/);
   });
-  it('includes the date on another day', () => {
-    expect(syncedLabel(at, new Date(2026, 11, 13, 1, 0).getTime())).toMatch(/Dec.*12.*(2:32|14:32)/);
+  it('is how many hours ago past 12 hours', () => {
+    expect(syncedLabel(at, later(12))).toEqual({ text: '12hr', phrase: '12 hours ago' });
+    expect(syncedLabel(at, later(14.5))).toEqual({ text: '14hr', phrase: '14 hours ago' });
+  });
+  it('is how many days ago past two days', () => {
+    expect(syncedLabel(at, later(47.9)).text).toBe('47hr');
+    expect(syncedLabel(at, later(75))).toEqual({ text: '3d', phrase: '3 days ago' });
   });
 });
