@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { createNodeWebSocket } from '@hono/node-ws';
-import { HIDDEN_VIEW, PROTOCOL, type Rec, type Viewer } from '@sync/core';
+import { ACCESS_CHANGED, HIDDEN_VIEW, PROTOCOL, type Rec, type Viewer } from '@sync/core';
 import {
   ACTIVITY_ARCHIVE_ID,
   MEMBER_QUERY_MAX,
@@ -17,6 +17,7 @@ import {
   type AdminOrganizationsResponse,
   type AdminSignInProvidersResponse,
   type BootstrapResponse,
+  type DevicesResponse,
   type GrantResponse,
   type Organization,
   type Session,
@@ -24,14 +25,15 @@ import {
   type SiteAdminsResponse,
 } from '@sync/domain';
 import type { Hub } from '@sync/server';
+import { AccessCache, ACCESS_TTL_MS, tierOn, type Access } from './access';
 import type { GrantStore } from './grants';
 import type { LocationCatalog } from './locations';
 import type { MemberProviders } from './memberProviders';
 import type { GoogleSignIn, SignInStart } from './google';
 import { hasMaskable, iconSizeOf, iconSourceFor, IconRenderer } from './icons';
 import { hostnameOf, type OrganizationStore } from './organizations';
-import { SESSION_COOKIE, SESSION_TTL_SECONDS, type SessionData, type SessionStore } from './sessions';
-import { devSignIn, memberSignIn, refreshSession, tierOn, type People } from './signIn';
+import { deviceLabel, SESSION_COOKIE, sessionIdOf, TOUCH_AFTER_MS, ttlOf, type SessionData, type SessionStore } from './sessions';
+import { devSignIn, memberSignIn, type People, type SignInResult } from './signIn';
 import type { WeatherSource } from './weather';
 
 export interface SyncAppOptions {
@@ -57,6 +59,10 @@ export interface SyncAppOptions {
   members?: MemberProviders;
   /** Tiers granted by managers, beside what members' groups give. */
   grants?: GrantStore;
+  /** What signed-in people may do, kept a few minutes; tests pass one with their own clock. */
+  access?: AccessCache;
+  /** How often open sync connections have their access checked again: 0, never (tests call `checkConnections`). */
+  accessCheckMs?: number;
   /** The saved-location catalog. */
   locations?: LocationCatalog;
   /** The ops dashboard's forecasts. */
@@ -65,13 +71,22 @@ export interface SyncAppOptions {
   debugActivity?(activityId: string, view: string): Promise<unknown>;
 }
 
-type Env = { Variables: { site: Organization; session: SessionData } };
+/** A request's session: who they are, its public id, and what they may do now. */
+type Signed = SessionData & Access & { sessionId: string };
+
+type Env = { Variables: { site: Organization; session: Signed } };
+
+/** An open sync connection: the session it opened with, and how to close it. */
+interface Connection {
+  session: Signed;
+  close(): void;
+}
 
 /** Who someone is, on the site they signed in on: which decides the activities they see. */
-const viewerOf = (session: SessionData): ActivityViewer => ({ ...viewerOfSession(session), siteId: session.orgId });
+const viewerOf = (session: Signed): ActivityViewer => ({ ...viewerOfSession(session), siteId: session.orgId });
 
 /** Who someone is on one activity: as signed in, unless they have a grant there. */
-function viewerOn(session: SessionData, activityId: string): Viewer {
+function viewerOn(session: Signed, activityId: string): Viewer {
   const viewer = viewerOf(session);
   const tier = tierOn(session, activityOfScope(activityId));
   return tier === viewer.tier ? viewer : { ...viewer, tier };
@@ -79,6 +94,8 @@ function viewerOn(session: SessionData, activityId: string): Viewer {
 
 export function createSyncApp(hub: Hub, options: SyncAppOptions) {
   const { organizations: orgs, sessions } = options;
+  const people: People = { members: options.members, grants: options.grants };
+  const access = options.access ?? new AccessCache(people);
   const iconRenderer = options.icons ?? new IconRenderer();
   const app = new Hono<Env>();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -108,23 +125,59 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     await next();
   });
 
-  /**
-   * The signed-in session, if it was started on this site. With the dev sign-in it may also come from
-   * `?session=`, so one browser can hold several (the harness's panes).
-   */
-  const sessionOf = async (c: Context<Env>): Promise<SessionData | undefined> => {
-    const id = (options.devSignIn && c.req.query('session')) || getCookie(c, SESSION_COOKIE);
-    const data = id ? await sessions.get(id) : undefined;
-    return data?.orgId === c.get('site').id ? data : undefined;
+  const sessionCookie = (c: Context, secret: string, data: Pick<SessionData, 'trusted'>, maxAge = ttlOf(data)) =>
+    setCookie(c, SESSION_COOKIE, secret, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/', maxAge });
+  /** Someone the member directory no longer has: their sessions end, and their connections close. */
+  const removed = async (personRef: string) => {
+    await sessions.removePerson(personRef);
+    hub.disconnectWhere((viewer) => viewer.userId === personRef);
   };
-  const people: People = { members: options.members, grants: options.grants };
-  const toSession = ({ orgId: _, grants: _grants, ...data }: SessionData): Session => ({ ...data, admin: orgs.isAdmin(data.email) });
+  const REMOVED = "You're no longer in the member directory.";
+
+  /**
+   * The signed-in session, if it was started on this site, with what they may do now; `removed` when
+   * the member directory no longer has them (their sessions are gone). With the dev sign-in it may
+   * also come from `?session=`, so one browser can hold several (the harness's panes). Once a day
+   * a session's use is noted, and a trusted one's cookie runs on with it.
+   */
+  const sessionOf = async (c: Context<Env>): Promise<Signed | 'removed' | undefined> => {
+    const fromUrl = options.devSignIn && c.req.query('session');
+    const secret = fromUrl || getCookie(c, SESSION_COOKIE);
+    const found = secret ? await sessions.get(secret) : undefined;
+    if (!secret || !found || found.data.orgId !== c.get('site').id) return undefined;
+    const now = await access.of(found.data);
+    if (!now) {
+      await removed(found.data.personRef);
+      deleteCookie(c, SESSION_COOKIE, { path: '/' });
+      return 'removed';
+    }
+    if (Date.now() - found.lastSeenAt > TOUCH_AFTER_MS) {
+      const expires = await sessions.touch(found.id);
+      if (expires && found.data.trusted && !fromUrl) sessionCookie(c, secret, found.data, Math.floor((expires - Date.now()) / 1000));
+    }
+    return { ...found.data, ...now, sessionId: found.id };
+  };
+  const toSession = ({ orgId: _, grants: _grants, sessionId: _id, via: _via, chosenTier: _chosen, trusted: _trusted, device: _device, createdAt: _created, ...data }: Signed): Session => ({
+    ...data,
+    admin: orgs.isAdmin(data.email),
+  });
   /** Routes below it need a session. */
   const signedIn = async (c: Context<Env>, next: () => Promise<void>) => {
     const session = await sessionOf(c);
+    if (session === 'removed') return c.json({ error: REMOVED }, 403);
     if (!session) return c.json({ error: 'Not signed in' }, 401);
     c.set('session', session);
     await next();
+  };
+  /** A new session for someone who signed in on this device; what they may do, or why they may not. */
+  const startSession = async (c: Context<Env>, result: Extract<SignInResult, { ok: true }>, trusted: boolean): Promise<{ secret: string; session: Signed } | undefined> => {
+    // Signing in is when they'd expect any change to count: looked up afresh.
+    access.forget(result.identity.personRef);
+    const now = await access.of(result.identity);
+    if (!now) return undefined;
+    const data: SessionData = { ...result.identity, trusted, device: deviceLabel(c.req.header('user-agent')), createdAt: Date.now() };
+    const secret = await sessions.create(data);
+    return { secret, session: { ...data, ...now, sessionId: sessionIdOf(secret) } };
   };
 
   app.get('/api/bootstrap', (c) =>
@@ -169,17 +222,18 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
   // Sign-in. Sessions are per hostname: the cookie isn't shared with other sites.
   app.get('/api/auth/session', async (c) => {
     const data = await sessionOf(c);
-    return c.json({ session: data ? toSession(data) : null } satisfies SessionResponse);
+    return c.json({ session: data && data !== 'removed' ? toSession(data) : null, ...(data === 'removed' && { error: REMOVED }) } satisfies SessionResponse);
   });
   if (options.devSignIn) {
     app.post('/api/auth/dev', async (c) => {
       const result = await devSignIn(people, c.get('site'), await c.req.json().catch(() => undefined));
       if (!result.ok) return c.json({ error: result.error }, result.status);
-      const id = await sessions.create(result.session);
-      // `?token=1`: the session id comes back for `?session=`, and no cookie is set.
-      if (c.req.query('token') === '1') return c.json({ session: toSession(result.session), token: id });
-      setCookie(c, SESSION_COOKIE, id, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_SECONDS });
-      return c.json({ session: toSession(result.session) } satisfies SessionResponse);
+      const started = await startSession(c, result, result.trusted ?? false);
+      if (!started) return c.json({ error: REMOVED }, 403);
+      // `?token=1`: the session's secret comes back for `?session=`, and no cookie is set.
+      if (c.req.query('token') === '1') return c.json({ session: toSession(started.session), token: started.secret });
+      sessionCookie(c, started.secret, started.session);
+      return c.json({ session: toSession(started.session) } satisfies SessionResponse);
     });
   }
   // Sign-in with Google, through the site's provider: off to Google, and back with a code. What's
@@ -187,24 +241,33 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
   // goes back to the app as `?signinError=`.
   const signInOf = (c: Context<Env>) => options.signIn?.forSite(c.get('site').id);
   const LOGIN_COOKIE = 'sync_login';
+  // The email this browser last signed in with, so Google can skip its account chooser.
+  const HINT_COOKIE = 'sync_hint';
+  const HINT_MAX_AGE = 60 * 60 * 24 * 365;
   const callbackOf = (c: Context<Env>) => options.signInCallback ?? `${scheme}://${c.req.header('host')}/api/auth/callback`;
   // Only a path on this site, never another site (//host).
   const pathOnly = (then: string | undefined) => (then && /^\/(?![/\\])/.test(then) ? then : '/');
 
+  // `?trust=1`: keep them signed in on this device. `?pick=1`: let them choose another Google account
+  // than the one they last used here.
   app.get('/api/auth/login', async (c) => {
     const google = signInOf(c);
     if (!google) return c.json({ error: 'This site has no sign-in provider' }, 404);
-    const { url, keep } = google.start(callbackOf(c), options.signInCallback && Buffer.from(c.req.header('host') ?? '').toString('base64url'));
-    const value = Buffer.from(JSON.stringify({ ...keep, then: pathOnly(c.req.query('then')) })).toString('base64url');
+    const pick = c.req.query('pick') === '1';
+    const { url, keep } = google.start(callbackOf(c), options.signInCallback && Buffer.from(c.req.header('host') ?? '').toString('base64url'), {
+      loginHint: pick ? undefined : getCookie(c, HINT_COOKIE),
+      selectAccount: pick,
+    });
+    const value = Buffer.from(JSON.stringify({ ...keep, then: pathOnly(c.req.query('then')), trusted: c.req.query('trust') === '1' })).toString('base64url');
     setCookie(c, LOGIN_COOKIE, value, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/api/auth', maxAge: 600 });
     return c.redirect(url);
   });
   app.get('/api/auth/callback', async (c) => {
     const raw = getCookie(c, LOGIN_COOKIE);
     deleteCookie(c, LOGIN_COOKIE, { path: '/api/auth' });
-    let kept: (SignInStart & { then: string }) | undefined;
+    let kept: (SignInStart & { then: string; trusted?: boolean }) | undefined;
     try {
-      kept = raw ? (JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as SignInStart & { then: string }) : undefined;
+      kept = raw ? (JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as SignInStart & { then: string; trusted?: boolean }) : undefined;
     } catch {
       kept = undefined;
     }
@@ -221,16 +284,73 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     }
     const result = await memberSignIn(people, c.get('site'), email);
     if (!result.ok) return failed(c, result.error);
-    const id = await sessions.create(result.session);
-    setCookie(c, SESSION_COOKIE, id, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_SECONDS });
+    const started = await startSession(c, result, kept.trusted === true);
+    if (!started) return failed(c, REMOVED);
+    sessionCookie(c, started.secret, started.session);
+    setCookie(c, HINT_COOKIE, email, { httpOnly: true, secure: options.secureCookies, sameSite: 'Lax', path: '/api/auth', maxAge: HINT_MAX_AGE });
     return c.redirect(pathOnly(kept.then));
   });
   app.post('/api/auth/logout', async (c) => {
-    const id = getCookie(c, SESSION_COOKIE);
-    if (id) await sessions.remove(id);
+    const secret = getCookie(c, SESSION_COOKIE);
+    if (secret) await sessions.remove(sessionIdOf(secret));
     deleteCookie(c, SESSION_COOKIE, { path: '/' });
     return c.json({ status: 'ok' });
   });
+
+  // Their sessions on this site, one per device they signed in on; any of them may be ended here.
+  const devicesOf = async (session: Signed) => (await sessions.forPerson(session.personRef)).filter((s) => s.data.orgId === session.orgId);
+  app.get('/api/auth/devices', signedIn, async (c) => {
+    const session = c.get('session');
+    const devices = (await devicesOf(session)).map(({ id, data, expires, lastSeenAt }) => ({
+      id,
+      device: data.device ?? 'Unknown device',
+      trusted: data.trusted,
+      createdAt: data.createdAt,
+      lastSeenAt,
+      expires,
+      current: id === session.sessionId,
+    }));
+    return c.json({ devices } satisfies DevicesResponse);
+  });
+  app.delete('/api/auth/devices/:id', signedIn, async (c) => {
+    const session = c.get('session');
+    const id = c.req.param('id')!;
+    if (!(await devicesOf(session)).some((s) => s.id === id)) return c.json({ error: 'not_found' }, 404);
+    await sessions.remove(id);
+    for (const conn of connections) if (conn.session.sessionId === id) conn.close();
+    if (id === session.sessionId) deleteCookie(c, SESSION_COOKIE, { path: '/' });
+    return c.json({ status: 'ok' });
+  });
+
+  /**
+   * Open sync connections, and the session and access each opened with. Every `accessCheckMs` each is
+   * checked again (`checkConnections`): one whose session has ended, or whose access has changed, is
+   * closed, and its client reconnects as who they are now, or finds itself signed out.
+   */
+  const connections = new Set<Connection>();
+  const accessKey = (a: Access) => JSON.stringify([a.tier, Object.entries(a.grants).sort(([x], [y]) => x.localeCompare(y))]);
+  const checkConnections = async () => {
+    const byPerson = new Map<string, Connection[]>();
+    for (const conn of connections) byPerson.set(conn.session.personRef, [...(byPerson.get(conn.session.personRef) ?? []), conn]);
+    for (const [personRef, conns] of byPerson) {
+      try {
+        const live = new Map((await sessions.forPerson(personRef)).map((s) => [s.id, s.data]));
+        for (const conn of conns) {
+          const data = live.get(conn.session.sessionId);
+          const now = data && (await access.of(data));
+          if (data && !now) {
+            await removed(personRef);
+            break;
+          }
+          if (!now || accessKey(now) !== accessKey(conn.session)) conn.close();
+        }
+      } catch (err) {
+        console.warn(`couldn't check ${personRef}'s access`, err);
+      }
+    }
+  };
+  const accessCheckMs = options.accessCheckMs ?? ACCESS_TTL_MS;
+  if (accessCheckMs > 0) setInterval(() => void checkConnections(), accessCheckMs).unref();
 
   app.get(
     '/api/sync',
@@ -240,12 +360,16 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
       const session = c.get('session');
       const viewer = viewerOf(session);
       let handlers: ReturnType<Hub['connect']> | undefined;
+      let stopTracking = () => {};
       return {
         onOpen(_evt, ws) {
           if (!offered.includes(PROTOCOL)) {
             ws.close(4400, `expected subprotocol ${PROTOCOL}`);
             return;
           }
+          const open = { session, close: () => ws.close(ACCESS_CHANGED, 'access changed') };
+          connections.add(open);
+          stopTracking = () => connections.delete(open);
           handlers = hub.connect({
             viewer,
             // Undefined, the usual case, without a grant there.
@@ -263,6 +387,7 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
           if (typeof evt.data === 'string') handlers?.message(evt.data);
         },
         onClose() {
+          stopTracking();
           handlers?.close();
         },
       };
@@ -314,12 +439,12 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
   }
 
   // Tier grants: someone managing an activity may let a person on its roster manage it too, and
-  // take that away. It counts on that activity only, at once: their sessions are
-  // brought up to date and their connections closed, so their clients reconnect as who they are now.
+  // take that away. It counts on that activity only, at once: their access is looked up afresh and
+  // their connections closed, so their clients reconnect as who they are now.
   const { grants } = options;
   if (grants) {
     const changed = async (personRef: string) => {
-      await sessions.updatePerson(personRef, (data) => refreshSession(people, data));
+      access.forget(personRef);
       hub.disconnectWhere((viewer) => viewer.userId === personRef);
     };
     const grantPath = '/api/activities/:activityId/grants/:personRef';
@@ -461,5 +586,5 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
   // Unknown API paths get a JSON 404 rather than the UI's index.html fallback.
   app.all('/api/*', (c) => c.json({ error: 'not_found' }, 404));
 
-  return { app, injectWebSocket };
+  return { app, injectWebSocket, checkConnections };
 }

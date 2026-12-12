@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, screen } from '@testing-library/react';
-import { serverWithActivity } from './app';
+import { serverWithActivity, signIn } from './app';
 
 let server: Awaited<ReturnType<typeof serverWithActivity>> | undefined;
 
@@ -15,8 +15,25 @@ describe('the login panel', () => {
     server = await serverWithActivity({ devSignIn: false, googleSignIn: true });
     server.renderApp('/mission/a1');
     const google = await screen.findByRole('link', { name: 'Sign in with Google' });
-    expect(google.getAttribute('href')).toBe(`/api/auth/login?then=${encodeURIComponent('/mission/a1')}`);
+    expect(google.getAttribute('href')).toBe(`/api/auth/login?then=${encodeURIComponent('/mission/a1')}&trust=1`);
+    expect(screen.getByRole('link', { name: 'Use a different Google account' }).getAttribute('href')).toBe(`/api/auth/login?then=${encodeURIComponent('/mission/a1')}&trust=1&pick=1`);
     expect(screen.queryByText('Dev sign-in')).toBeNull();
+  });
+
+  it('keeps them signed in on this device unless they untick it', async () => {
+    server = await serverWithActivity({ devSignIn: false, googleSignIn: true });
+    server.renderApp('/');
+    const keep = await screen.findByLabelText('Keep me signed in on this device');
+    expect((keep as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(keep);
+    expect(screen.getByRole('link', { name: 'Sign in with Google' }).getAttribute('href')).toBe(`/api/auth/login?then=${encodeURIComponent('/')}`);
+  });
+
+  it('passes the choice on to the dev sign-in', async () => {
+    server = await serverWithActivity();
+    server.renderApp('/');
+    await signIn('Avery Lindqvist', 'kcsara:1');
+    expect(server.session()?.trusted).toBe(true);
   });
 
   it('says why a sign-in was refused, once', async () => {

@@ -8,7 +8,8 @@ import { MemoryLocationCatalog } from '../../server/src/locations';
 import { FixtureDirectory, fixtureMembers } from '../../server/src/members';
 import { MemberProviders } from '../../server/src/memberProviders';
 import { OrganizationStore } from '../../server/src/organizations';
-import { devSignIn, refreshSession, tierOn } from '../../server/src/signIn';
+import { AccessCache, tierOn, type Access } from '../../server/src/access';
+import { devSignIn } from '../../server/src/signIn';
 import type { SessionData } from '../../server/src/sessions';
 import { MemoryGrantStore } from '../../server/src/grants';
 import { SummaryWriter } from '../../server/src/summaries';
@@ -71,18 +72,23 @@ export const WEATHER: WeatherReport = {
   period: { name: 'This Afternoon', temperature: 41, temperatureUnit: 'F', humidity: 88, windSpeed: '5 mph', shortForecast: 'Light Rain', icon: null },
 };
 
+/** A session, with what they may do, as the server works it out for each request. */
+type Signed = SessionData & Access;
+
 /** The server's API in memory, for one browser on CRT's site: it keeps one session (`current`). */
-function apiFor(locations: MemoryLocationCatalog, orgs: OrganizationStore, hub: Hub, grants: MemoryGrantStore): { api: Api; current: () => SessionData | null; changed: (personRef: string) => Promise<void> } {
+function apiFor(locations: MemoryLocationCatalog, orgs: OrganizationStore, hub: Hub, grants: MemoryGrantStore): { api: Api; current: () => Signed | null; changed: (personRef: string) => Promise<void> } {
   const members = new MemberProviders(orgs, (config) => directories[config.id as keyof typeof directories]);
   const people = { members, grants };
-  let data: SessionData | null = null;
-  const toSession = ({ orgId: _, grants: _grants, ...rest }: SessionData): Session => ({ ...rest, admin: orgs.isAdmin(rest.email) });
+  const access = new AccessCache(people);
+  let data: Signed | null = null;
+  const toSession = ({ orgId: _, grants: _grants, via: _via, chosenTier: _chosen, trusted: _trusted, device: _device, createdAt: _created, ...rest }: Signed): Session => ({ ...rest, admin: orgs.isAdmin(rest.email) });
   const managing = (activityId: string) => {
     if (!data || tierOn(data, activityId) !== 'manage') throw new Error('Only a manager of this activity can grant tiers');
   };
-  // As the server: their session brought up to date, and their connections closed.
+  // As the server: their access looked up afresh, and their connections closed.
   const changed = async (personRef: string) => {
-    if (data?.personRef === personRef) data = await refreshSession(people, data);
+    access.forget(personRef);
+    if (data?.personRef === personRef) data = { ...data, ...(await access.of(data))! };
     hub.disconnectWhere((viewer) => viewer.userId === personRef);
   };
   const site = () => orgs.get(CRT.id)!;
@@ -97,11 +103,17 @@ function apiFor(locations: MemoryLocationCatalog, orgs: OrganizationStore, hub: 
     async devSignIn(request) {
       const result = await devSignIn(people, site(), request);
       if (!result.ok) throw new Error(result.error);
-      data = result.session;
+      data = { ...result.identity, trusted: result.trusted ?? false, createdAt: Date.now(), ...(await access.of(result.identity))! };
       return toSession(data);
     },
     async signOut() {
       data = null;
+    },
+    async devices() {
+      return data ? [{ id: 'this', device: 'Chrome on Windows', trusted: data.trusted, createdAt: data.createdAt, lastSeenAt: Date.now(), expires: Date.now() + 86_400_000, current: true }] : [];
+    },
+    async signOutDevice(id) {
+      if (id === 'this') data = null;
     },
     // As the server's routes: the archive, and one activity as they see it there.
     async activities() {
@@ -204,7 +216,7 @@ export async function serverWithActivity(options: { siteAdmins?: string[]; devSi
     const index = nextClient++;
     return render(<App bootstrap={async () => site()} api={api} sync={{ transport: transport(index), persistence: () => new MemoryPersistence() }} />);
   };
-  return { net, seed, locations, organizations, grants, grantManage, renderApp, stop: () => seed.stop() };
+  return { net, seed, locations, organizations, grants, grantManage, renderApp, session: current, stop: () => seed.stop() };
 }
 
 /** Signs in by email (`given.family@crt.example.org`); everyone named here is in CRT's directory. */
