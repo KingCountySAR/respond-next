@@ -21,7 +21,9 @@ import { useSyncClient } from './sync';
 /** The page frame every screen uses: the app bar (title, connection, account menu) over the content. */
 export function ToolbarPage({ children, maxWidth }: { children: ReactNode; maxWidth?: false | Breakpoint }) {
   const { shortTitle } = useSite().organization;
-  const connected = useSyncStatus(useSyncClient()).state === 'live';
+  const status = useSyncStatus(useSyncClient());
+  const connected = status.state === 'live';
+  const asOf = connected || status.syncedAt === undefined ? undefined : syncedLabel(status.syncedAt);
   const [path] = useBrowserLocation();
   const inOps = OPS_PATH.test(path);
 
@@ -45,8 +47,13 @@ export function ToolbarPage({ children, maxWidth }: { children: ReactNode; maxWi
             >
               {inOps ? <RespondButton path={path} /> : <OpsButton path={path} />}
               {/* Padded as a large IconButton is, so it lines up with the buttons beside it. */}
-              <Box sx={{ display: 'inline-flex', p: 1.5 }} title={connected ? 'Connected' : 'Offline'}>
+              <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, p: 1.5 }} title={connected ? 'Connected' : asOf ? `Offline. Showing what was known at ${asOf}.` : 'Offline'}>
                 {connected ? <CloudIcon fontSize="medium" /> : <NoCloudIcon fontSize="medium" />}
+                {asOf && (
+                  <Typography variant="caption" component="span" aria-label={`As of ${asOf}`}>
+                    {asOf}
+                  </Typography>
+                )}
               </Box>
             </Stack>
           </Typography>
@@ -59,6 +66,13 @@ export function ToolbarPage({ children, maxWidth }: { children: ReactNode; maxWi
       </Box>
     </Container>
   );
+}
+
+/** When it was last up to date: the time, with the date too if it wasn't today. */
+export function syncedLabel(at: number, now = Date.now()): string {
+  const when = new Date(at);
+  const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return when.toDateString() === new Date(now).toDateString() ? time : `${when.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
 // The ops section, and the pages there or in the respond section about one activity. The title goes

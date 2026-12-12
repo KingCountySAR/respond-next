@@ -1,10 +1,15 @@
 /**
  * One SyncClient for the signed-in session, shared by every page. Sections open activities on it
  * through `ActivityLayout`; it keeps them offline-ready in IndexedDB.
+ *
+ * Every open (not closed) activity they can see stays subscribed while the app runs, not just the
+ * one on screen: someone who looks at the app anywhere before driving out of coverage has every
+ * active mission as it was then.
  */
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import { IndexedDbPersistence, SyncClient, WebSocketTransport, type ClientPersistence, type Transport } from '@sync/client';
 import type { ActivityClient } from '@sync/model';
+import { observer, useActivityList, useKeepOpen } from '@sync/model/react';
 import { activityRegistry, clientViewerOn } from '@sync/domain';
 import { useApi } from './api';
 import { useAuth, viewerOf, type Session } from './auth';
@@ -56,8 +61,32 @@ export function SyncProvider({ session, options = {}, children }: { session: Ses
     });
   }, [client, recheck]);
 
-  return <SyncContext.Provider value={client}>{children}</SyncContext.Provider>;
+  // Hidden, the page may be frozen or killed without warning: save now rather than shortly.
+  useEffect(() => {
+    const save = () => client.saveNow();
+    const hidden = () => document.visibilityState === 'hidden' && save();
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', save);
+    return () => {
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', save);
+    };
+  }, [client]);
+
+  return (
+    <SyncContext.Provider value={client}>
+      <KeepActiveOpen client={client} />
+      {children}
+    </SyncContext.Provider>
+  );
 }
+
+const KeepActiveOpen = observer(function KeepActiveOpen({ client }: { client: ActivityClient }) {
+  const list = useActivityList(client);
+  const active = list?.activities.filter((a) => a.isActive).map((a) => a.id) ?? [];
+  useKeepOpen(client, active);
+  return null;
+});
 
 export function useSyncClient(): ActivityClient {
   const client = useContext(SyncContext);

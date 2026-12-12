@@ -99,6 +99,19 @@ export function useActivityList(client: ActivityClient): ActivityList | null {
   return list;
 }
 
+/**
+ * Keeps these activities open, live, while the component is mounted, whether or not a page shows
+ * them: offline, each is as current as the last connection rather than the last visit to it.
+ */
+export function useKeepOpen(client: ActivityClient, activityIds: readonly string[]): void {
+  const key = [...activityIds].sort().join('\n');
+  useEffect(() => {
+    // Ones still wanted are taken again before the old leases' linger runs out, so they stay open.
+    const leases = key ? key.split('\n').map((id) => acquireActivityModel(client, id)) : [];
+    return () => leases.forEach((l) => l.release());
+  }, [client, key]);
+}
+
 /** An activity's log, open while any component uses it; null until it's loaded. Managers only. */
 export function useActivityLog(client: ActivityClient, activityId: string): ActivityLog | null {
   const [log, setLog] = useState<ActivityLog | null>(() => loaded<ActivityLog>(client, activityLogId(activityId)) ?? null);
