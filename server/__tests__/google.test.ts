@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { OrganizationSeed, type AdminSignInProvidersResponse, type BootstrapResponse, type SessionResponse } from '@sync/domain';
 import { GoogleSignIn, SignInProviders } from '../src/google';
 import { OrganizationStore } from '../src/organizations';
+import { SESSION_TTL_SECONDS, TRUSTED_TTL_SECONDS } from '../src/sessions';
 import { CRT_HOST, testApp, testSeed } from './helpers';
 
 const CLIENT_ID = 'respond-app.apps.googleusercontent.com';
@@ -39,8 +40,8 @@ function setup(who: Record<string, unknown> = { email: 'Bo.Okafor@crt.example.or
   const request = (path: string, cookie?: string, host = CRT_HOST) => app.request(path, { headers: { host, ...(cookie && { cookie }) } });
 
   /** Off to Google: where to, and the cookie this site keeps meanwhile. */
-  const start = async (then = '/mission/a1') => {
-    const res = await request(`/api/auth/login?then=${encodeURIComponent(then)}`);
+  const start = async (then = '/mission/a1', more = '', cookie?: string) => {
+    const res = await request(`/api/auth/login?then=${encodeURIComponent(then)}${more}`, cookie);
     const to = new URL(res.headers.get('location')!);
     nonce = to.searchParams.get('nonce')!;
     return { res, to, state: to.searchParams.get('state')!, cookie: res.headers.get('set-cookie')!.split(';')[0]! };
@@ -48,13 +49,36 @@ function setup(who: Record<string, unknown> = { email: 'Bo.Okafor@crt.example.or
   /** Back from Google; the session cookie, if one was set. */
   const finish = async (state: string, cookie: string | undefined, query = 'code=c1') => {
     const res = await request(`/api/auth/callback?${query}&state=${state}`, cookie);
-    const session = res.headers.getSetCookie().find((c) => c.startsWith('sync_session='))?.split(';')[0];
-    return { res, location: res.headers.get('location'), session };
+    const set = res.headers.getSetCookie();
+    const session = set.find((c) => c.startsWith('sync_session='))?.split(';')[0];
+    const maxAge = Number(/Max-Age=(\d+)/.exec(set.find((c) => c.startsWith('sync_session=')) ?? '')?.[1]);
+    const hint = set.find((c) => c.startsWith('sync_hint='))?.split(';')[0];
+    return { res, location: res.headers.get('location'), session, maxAge, hint };
   };
   return { app, organizations, request, start, finish, seen };
 }
 
 describe('sign-in with Google', () => {
+  it('keeps a trusted device signed in, and goes straight to the account last used', async () => {
+    const { start, finish } = setup();
+    const first = await start('/', '&trust=1');
+    // Nothing to hint at yet, and no account chooser forced on them.
+    expect(first.to.searchParams.has('login_hint')).toBe(false);
+    expect(first.to.searchParams.has('prompt')).toBe(false);
+    const back = await finish(first.state, first.cookie);
+    expect(back.maxAge).toBe(TRUSTED_TTL_SECONDS);
+    expect(back.hint).toBe(`sync_hint=${encodeURIComponent('bo.okafor@crt.example.org')}`);
+
+    const again = await start('/', '', back.hint);
+    expect(again.to.searchParams.get('login_hint')).toBe('bo.okafor@crt.example.org');
+    expect((await finish(again.state, again.cookie)).maxAge).toBe(SESSION_TTL_SECONDS);
+    // Choosing another account: Google's chooser, and no hint.
+    const other = await start('/', '&pick=1', back.hint);
+    expect(other.to.searchParams.get('prompt')).toBe('select_account');
+    expect(other.to.searchParams.has('login_hint')).toBe(false);
+  });
+
+
   it('signs in a member the directory knows, and goes back where they were', async () => {
     const { start, finish, request, seen } = setup();
     const { to, state, cookie } = await start();

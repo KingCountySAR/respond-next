@@ -1,7 +1,9 @@
 /**
  * Who is signed in: the server's session for this site (a cookie the WebSocket sends too). A copy is
  * kept so the app still opens, signed in, when the server can't be reached; the server's answer
- * replaces it whenever there is one. Signing in is the development sign-in until Google sign-in.
+ * replaces it whenever there is one. It's asked again when the app comes back to the foreground or
+ * online, and when the sync connection drops (`recheck`): their tier may have changed, or they may
+ * have been signed out.
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { viewerOfSession, type DevSignInRequest, type Session } from '@sync/domain';
@@ -37,6 +39,8 @@ interface Auth {
   checked: boolean;
   /** Throws with the reason sign-in was refused. */
   devSignIn(request: DevSignInRequest): Promise<void>;
+  /** Asks the server again; offline, keeps what there is. */
+  recheck(): void;
   signOut(): Promise<void>;
 }
 
@@ -51,6 +55,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSessionState(s);
   }, []);
 
+  const [asks, setAsks] = useState(0);
+  const recheck = useCallback(() => setAsks((n) => n + 1), []);
   useEffect(() => {
     let live = true;
     api
@@ -62,14 +68,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       live = false;
     };
-  }, [api, setSession]);
+  }, [api, setSession, asks]);
+  useEffect(() => {
+    const visible = () => document.visibilityState === 'visible' && recheck();
+    window.addEventListener('online', recheck);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      window.removeEventListener('online', recheck);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [recheck]);
 
   const devSignIn = useCallback(async (request: DevSignInRequest) => setSession(await api.devSignIn(request)), [api, setSession]);
   const signOut = useCallback(async () => {
     setSession(undefined);
     await api.signOut().catch(() => {});
   }, [api, setSession]);
-  const auth = useMemo(() => ({ session, checked, devSignIn, signOut }), [session, checked, devSignIn, signOut]);
+  const auth = useMemo(() => ({ session, checked, devSignIn, recheck, signOut }), [session, checked, devSignIn, recheck, signOut]);
   return <AuthContext.Provider value={auth}>{children}</AuthContext.Provider>;
 }
 
