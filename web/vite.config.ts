@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
@@ -31,8 +32,39 @@ function precompress(): Plugin {
   };
 }
 
+/** `src/sw.js`'s line that the build fills in. */
+export const SW_BUILD_LINE = "const BUILD = { version: 'dev', assets: [] };";
+
+/** The service worker as built: `source` with this build's files, and a version that changes with them. */
+export function builtServiceWorker(source: string, indexHtml: string, assets: string[]): string {
+  if (!source.includes(SW_BUILD_LINE)) throw new Error(`sw.js has no line ${SW_BUILD_LINE}`);
+  const files = assets.filter((f) => !/\.(br|gz)$/.test(f)).sort();
+  // index.html names every built file by its content: its hash is the build's.
+  const version = createHash('sha256').update(indexHtml).update(files.join('\n')).digest('hex').slice(0, 16);
+  return source.replace(SW_BUILD_LINE, `const BUILD = ${JSON.stringify({ version, assets: files.map((f) => `/assets/${f}`) })};`);
+}
+
+/**
+ * Writes /sw.js (from `src/sw.js`) with the build's files, for the app to work offline. Only in
+ * builds: the dev server has none, so it's always fresh.
+ */
+function serviceWorker(): Plugin {
+  let outDir = '';
+  return {
+    name: 'service-worker',
+    apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir;
+    },
+    closeBundle() {
+      const source = readFileSync(new URL('./src/sw.js', import.meta.url), 'utf8');
+      writeFileSync(join(outDir, 'sw.js'), builtServiceWorker(source, readFileSync(join(outDir, 'index.html'), 'utf8'), readdirSync(join(outDir, 'assets'))));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), precompress()],
+  plugins: [react(), precompress(), serviceWorker()],
   server: {
     port: Number(process.env.UI_PORT ?? 4000),
     strictPort: true,

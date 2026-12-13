@@ -46,7 +46,7 @@ describe('home', () => {
     await signIn('Alice Adams', 'kcsara:101', 'manage');
     await waitFor(() => expect(screen.getAllByText(TITLE, { selector: 'h6' }).length).toBeGreaterThan(0));
     const mission = within(card(TITLE, screen.getAllByText(TITLE, { selector: 'h6' }).length - 1));
-    fireEvent.click(mission.getByRole('button', { name: 'Unit status' }));
+    fireEvent.click(await mission.findByRole('button', { name: 'Unit status' }));
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Stand Down' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Stand Down' }));
     await waitFor(() => expect(currentUnitStatus(server.seed.snapshot(ACTIVITY), 'org-crt')?.status).toBe('stoodDown'));

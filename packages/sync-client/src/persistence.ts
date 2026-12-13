@@ -4,6 +4,8 @@ import type { PersistedActivity } from '@sync/core';
 export interface ClientMeta {
   clientId: string;
   nextMutationId: number;
+  /** When it last knew it was up to date (`SyncStatus.syncedAt`). */
+  syncedAt?: number;
 }
 
 export interface ClientPersistence {
