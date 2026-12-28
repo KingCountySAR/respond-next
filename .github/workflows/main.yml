@@ -1,0 +1,114 @@
+name: Test and deploy
+
+# Every pull request is tested. What lands on main is tested, then deployed to the KCSARA VM: see "From GitHub" in
+# docs/DEPLOY.md.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    # A deploy restarts the app, so not for documentation alone.
+    paths-ignore: ['**.md', 'docs/**']
+  # To deploy main again by hand.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        # As in docker-compose.yml. Without it the Postgres tests skip themselves.
+        image: postgres:18.6-alpine
+        env:
+          POSTGRES_USER: sync
+          POSTGRES_PASSWORD: sync
+          POSTGRES_DB: sync
+        ports: ['5433:5432']
+        options: >-
+          --health-cmd "pg_isready -U sync -d sync"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://sync:sync@localhost:5433/sync
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # npm 10, which comes with Node 22, crashes resolving this tree's peer dependencies (see README).
+      - run: npm install -g npm@11.6.2
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      # What was tested is what's deployed.
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Its secrets are only for main (the environment's deployment branches).
+    environment:
+      name: production
+      url: ${{ vars.SITE_URL }}
+    # One at a time, and never stopped halfway.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Send to the VM
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          for name in DEPLOY_HOST DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS SITE_URL; do
+            [ -n "${!name}" ] || { echo "::error::The production environment has no $name (see docs/DEPLOY.md)"; exit 1; }
+          done
+          umask 077
+          key=$RUNNER_TEMP/deploy_key
+          known=$RUNNER_TEMP/known_hosts
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known"
+          # The same tar as `node deploy.mjs app` in the vm repo: deploy/'s files and dist/, side by side. The key can
+          # only run deploy-app.sh for respond there, whatever is asked for here.
+          tar -czf - -C deploy . -C .. dist |
+            ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" \
+              "$DEPLOY_HOST" 'sh /srv/kcsara/bin/deploy-app.sh respond'
+      - name: Check that it's up
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          # Several in a row, so a server that starts and then crashes doesn't pass.
+          ok=0
+          for _ in $(seq 40); do
+            if curl -fsS --max-time 5 -o /dev/null "$SITE_URL/health"; then ok=$((ok + 1)); else ok=0; fi
+            [ "$ok" -lt 5 ] || exit 0
+            sleep 3
+          done
+          echo "::error::Deployed, but $SITE_URL/health isn't answering. See 'On the VM' in docs/DEPLOY.md"
+          exit 1

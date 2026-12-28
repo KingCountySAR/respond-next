@@ -21,6 +21,37 @@ cd ../vm && node deploy.mjs app ../respond-sync
 The new build replaces the old one and the app restarts with it. The one before stays on the VM as
 `apps/respond/previous`.
 
+### From GitHub
+
+`.github/workflows/main.yml` tests every pull request, and tests and deploys what lands on `main` (except changes to
+documentation alone). It sends the VM the same files as the commands above, then checks `/health`. To deploy `main`
+again: Actions → Test and deploy → Run workflow.
+
+Setting it up, once:
+
+1. A key pair for this alone, with no passphrase: `ssh-keygen -t ed25519 -C respond-deploy -f respond-deploy`.
+2. On the VM, its public half in the deploying user's `~/.ssh/authorized_keys`, able to run only this app's deploy:
+
+   ```
+   command="sh /srv/kcsara/bin/deploy-app.sh respond",restrict ssh-ed25519 AAAA... respond-deploy
+   ```
+
+3. On GitHub, Settings → Environments → New environment: `production`. Under Deployment branches and tags, only
+   `main`. Its secrets:
+   - `DEPLOY_HOST`: the ssh login, `user@host`
+   - `DEPLOY_SSH_KEY`: the private half, the whole file
+   - `DEPLOY_KNOWN_HOSTS`: the VM's host key, from `ssh-keyscan -t ed25519 <host>`; compare it with
+     `/etc/ssh/ssh_host_ed25519_key.pub` on the VM
+
+   And a variable, `SITE_URL`: a site the app answers on, `https://<host name>`, whose `/health` is checked after
+   each deploy.
+
+   Then delete the private half from your machine.
+
+The key runs one script, but that script runs the `compose.yaml` it's sent, which can mount anything on the VM. So
+whoever can push to `main` can control the whole VM: protect `main` (pull requests only, with the `test` check
+required).
+
 ## Sites
 
 Every organization has its own site, told apart by host name, so each host name is in two places: in the app (the
