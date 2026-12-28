@@ -16,6 +16,8 @@ export interface Session {
 
 export interface SessionResponse {
   session: Session | null;
+  /** Why there is none, when they were signed out for it, e.g. removed from the member directory. */
+  error?: string;
 }
 
 /**
@@ -30,6 +32,26 @@ export interface DevSignInRequest {
   personRef?: string;
   tier?: Tier;
   class: ActivityViewer['class'];
+  /** Keep them signed in on this device (until it goes unused for 180 days), not for a day. */
+  trusted?: boolean;
+}
+
+/** One of the signed-in person's sessions, on some device (`GET /api/auth/devices`). */
+export interface DeviceSession {
+  /** Its public id, for `DELETE /api/auth/devices/:id`. */
+  id: string;
+  /** What the device is, e.g. "Chrome on Android". */
+  device: string;
+  trusted: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  expires: number;
+  /** The session this request came with. */
+  current: boolean;
+}
+
+export interface DevicesResponse {
+  devices: DeviceSession[];
 }
 
 export const viewerOfSession = (s: Pick<Session, 'userId' | 'tier' | 'class' | 'personRef' | 'name'>): ActivityViewer => ({ userId: s.userId, tier: s.tier, class: s.class, personRef: s.personRef, name: s.name });

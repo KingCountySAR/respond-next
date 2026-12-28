@@ -38,9 +38,10 @@ export class GoogleSignIn {
 
   /**
    * A new sign-in: where to send the browser, and what to keep for its return. A `tag` (URL-safe)
-   * goes at the end of the state, after a dot.
+   * goes at the end of the state, after a dot. With a `loginHint` (the email last used), Google goes
+   * straight to that account when it can; `selectAccount` asks which account instead.
    */
-  start(redirectUri: string, tag?: string): { url: string; keep: SignInStart } {
+  start(redirectUri: string, tag?: string, choose: { loginHint?: string; selectAccount?: boolean } = {}): { url: string; keep: SignInStart } {
     const keep = { state: tag ? `${random()}.${tag}` : random(), nonce: random(), verifier: random() };
     const url = new URL(AUTHORIZE);
     for (const [k, v] of Object.entries({
@@ -52,7 +53,8 @@ export class GoogleSignIn {
       nonce: keep.nonce,
       code_challenge: createHash('sha256').update(keep.verifier).digest('base64url'),
       code_challenge_method: 'S256',
-      prompt: 'select_account',
+      ...(choose.selectAccount && { prompt: 'select_account' }),
+      ...(!choose.selectAccount && choose.loginHint && { login_hint: choose.loginHint }),
     }))
       url.searchParams.set(k, v);
     return { url: url.toString(), keep };

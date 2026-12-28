@@ -3,6 +3,7 @@ import { Divider, IconButton, Menu, MenuItem } from '@mui/material';
 import { useState, type MouseEvent } from 'react';
 import { useLocation } from 'wouter';
 import { useAuth } from './auth';
+import { DevicesDialog } from './DevicesDialog';
 import { useDialogs } from './dialogs';
 import { PreferencesDialog } from './PreferencesDialog';
 
@@ -54,6 +55,15 @@ export function AppMenu() {
               Organizations
             </MenuItem>
           )}
+          <MenuItem
+            disabled={!session}
+            onClick={() => {
+              handleClose();
+              open(DevicesDialog, {});
+            }}
+          >
+            Signed-in Devices
+          </MenuItem>
           <MenuItem
             disabled={!session}
             onClick={() => {

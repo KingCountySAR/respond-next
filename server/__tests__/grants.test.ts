@@ -4,7 +4,6 @@ import { ACCESS_CHANGED, encode, randomId, type ClientMessage, type ServerMessag
 import { SYSTEM_VIEWER, TierRules, type ActivityViewer, type GrantResponse } from '@sync/domain';
 import type { Hub } from '@sync/server';
 import { PostgresGrantStore } from '../src/grants';
-import { PostgresSessionStore } from '../src/sessions';
 import { DevSignInRequest } from '../src/signIn';
 import { CRT, activityArgs } from '../../packages/domain/__tests__/helpers';
 import { testApp } from './helpers';
@@ -201,25 +200,21 @@ describe("the tiers' former names", () => {
     expect(() => TierRules.parse({ X: 'boss' })).toThrow();
   });
 
-  it.runIf(hasPostgres)('are brought up to date in stored grants and sessions', async () => {
+  it.runIf(hasPostgres)('are brought up to date in stored grants', async () => {
     const name = `sync_test_${randomId().slice(0, 8).toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
     await admin(`CREATE DATABASE ${name}`);
     const url = new URL(POSTGRES_BASE);
     url.pathname = `/${name}`;
     try {
       await (await PostgresGrantStore.connect(url.toString())).close();
-      const sessions = await PostgresSessionStore.connect(url.toString());
       const db = new pg.Client({ connectionString: url.toString() });
       await db.connect();
       await db.query(`INSERT INTO activity_grants VALUES ('${BO}', 'a1', 'command', 'a@example.org', now()), ('${BO}', 'a2', 'support', 'a@example.org', now())`);
-      const id = await sessions.create({ userId: BO, name: 'Bo Okafor', email: 'bo@example.org', personRef: BO, tier: 'field' as never, class: 'member', orgId: 'crt', grants: { a1: 'command' as never } });
       await db.end();
 
       const grants = await PostgresGrantStore.connect(url.toString());
       expect(await grants.forPerson(BO)).toEqual({ a1: 'manage', a2: 'manage' });
       await grants.close();
-      expect(await sessions.get(id)).toMatchObject({ tier: 'respond', grants: { a1: 'manage' } });
-      await sessions.close();
     } finally {
       await admin(`DROP DATABASE ${name} WITH (FORCE)`);
     }

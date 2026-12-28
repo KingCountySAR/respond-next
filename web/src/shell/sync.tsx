@@ -7,7 +7,7 @@ import { IndexedDbPersistence, SyncClient, WebSocketTransport, type ClientPersis
 import type { ActivityClient } from '@sync/model';
 import { activityRegistry, clientViewerOn } from '@sync/domain';
 import { useApi } from './api';
-import { viewerOf, type Session } from './auth';
+import { useAuth, viewerOf, type Session } from './auth';
 
 export interface SyncOptions {
   /** Tests pass an offline transport and memory persistence. */
@@ -43,6 +43,18 @@ export function SyncProvider({ session, options = {}, children }: { session: Ses
     void client.start();
     return () => client.stop();
   }, [client]);
+
+  // A live connection dropping may be the server closing it because their access changed, or their
+  // session ended: ask who they are now, and a different tier makes a new client.
+  const { recheck } = useAuth();
+  useEffect(() => {
+    let wasLive = client.status.state === 'live';
+    return client.onStatus(() => {
+      const live = client.status.state === 'live';
+      if (wasLive && !live) recheck();
+      wasLive = live;
+    });
+  }, [client, recheck]);
 
   return <SyncContext.Provider value={client}>{children}</SyncContext.Provider>;
 }

@@ -6,6 +6,8 @@ import type {
   AdminMemberProvidersResponse,
   AdminSignInProvidersResponse,
   AdminOrganizationsResponse,
+  DeviceSession,
+  DevicesResponse,
   DevSignInRequest,
   GrantResponse,
   TierGrant,
@@ -27,6 +29,10 @@ export interface Api {
   /** The development sign-in; throws with the reason it was refused. */
   devSignIn(request: DevSignInRequest): Promise<Session>;
   signOut(): Promise<void>;
+  /** Their sessions on this site, one per device they signed in on. */
+  devices(): Promise<DeviceSession[]>;
+  /** Ends one of them: signs that device out. */
+  signOutDevice(id: string): Promise<void>;
   /** Every activity's summary, closed ones long ago included (the live list has open and recent ones). */
   activities(): Promise<ActivitySummary[]>;
   /** An activity as they see it, read once; null when there's no such activity. Throws when the server can't be reached. */
@@ -84,6 +90,12 @@ export const fetchApi: Api = {
   },
   async signOut() {
     await call('sign out', '/api/auth/logout', { method: 'POST' });
+  },
+  async devices() {
+    return (await call<DevicesResponse>('devices', '/api/auth/devices')).devices;
+  },
+  async signOutDevice(id) {
+    await call('sign out device', `/api/auth/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   async activities() {
     return (await call<ActivitiesResponse>('activities', '/api/activities')).data;
