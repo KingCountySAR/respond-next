@@ -67,6 +67,8 @@ export interface SyncAppOptions {
   locations?: LocationCatalog;
   /** The ops dashboard's forecasts. */
   weather?: WeatherSource;
+  /** Sync connections opened, closed and refused, a line each, for the server log. */
+  syncLog?(line: string): void;
   /** Dev-only JSON view of an activity's server state. Leave unset in production. */
   debugActivity?(activityId: string, view: string): Promise<unknown>;
 }
@@ -117,6 +119,15 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     return c.redirect(`${scheme}://${site}/api/auth/callback?${new URL(c.req.url).searchParams}`);
   });
 
+  // Sync connections that never open, and why. Ahead of the site lookup, whose refusals count too.
+  app.use('/api/sync', async (c, next) => {
+    const started = Date.now();
+    await next();
+    if (c.res.status < 400) return;
+    const why = c.error?.message ?? ((await c.res.clone().json().catch(() => undefined)) as { error?: string } | undefined)?.error ?? '';
+    options.syncLog?.(`sync: refused on ${hostnameOf(c.req.header('host'))} (${deviceLabel(c.req.header('user-agent')) ?? 'unknown device'}) after ${Date.now() - started} ms: HTTP ${c.res.status} ${why}`);
+  });
+
   // Everything else under /api is for one site, by hostname.
   app.use('/api/*', async (c, next) => {
     const site = orgs.forHost(c.req.header('host'));
@@ -145,7 +156,10 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
     const secret = fromUrl || getCookie(c, SESSION_COOKIE);
     const found = secret ? await sessions.get(secret) : undefined;
     if (!secret || !found || found.data.orgId !== c.get('site').id) return undefined;
-    const now = await access.of(found.data);
+    const now = await access.of(found.data).catch((err: unknown) => {
+      console.warn(`couldn't check ${found.data.personRef}'s access on ${c.get('site').shortTitle}, for ${c.req.path}: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    });
     if (!now) {
       await removed(found.data.personRef);
       deleteCookie(c, SESSION_COOKIE, { path: '/' });
@@ -361,8 +375,12 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
       const viewer = viewerOf(session);
       let handlers: ReturnType<Hub['connect']> | undefined;
       let stopTracking = () => {};
+      const who = `${session.personRef} on ${hostnameOf(c.req.header('host'))} (${deviceLabel(c.req.header('user-agent')) ?? 'unknown device'})`;
+      let openedAt = 0;
       return {
         onOpen(_evt, ws) {
+          openedAt = Date.now();
+          options.syncLog?.(`sync: ${who} connected`);
           if (!offered.includes(PROTOCOL)) {
             ws.close(4400, `expected subprotocol ${PROTOCOL}`);
             return;
@@ -386,7 +404,9 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
         onMessage(evt) {
           if (typeof evt.data === 'string') handlers?.message(evt.data);
         },
-        onClose() {
+        onClose(evt) {
+          // Quoted: the reason may be the client's.
+          options.syncLog?.(`sync: ${who} disconnected after ${Math.round((Date.now() - openedAt) / 1000)} s: ${evt.code}${evt.reason ? ` ${JSON.stringify(evt.reason)}` : ''}`);
           stopTracking();
           handlers?.close();
         },

@@ -138,6 +138,7 @@ const { app, injectWebSocket } = createSyncApp(hub, {
   grants,
   locations,
   weather: new NoaaWeather(),
+  syncLog: (line) => console.log(line),
   debugActivity: !devTools
     ? undefined
     : async (activityId, view) => {

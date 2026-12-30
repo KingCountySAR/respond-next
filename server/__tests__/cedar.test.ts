@@ -87,6 +87,22 @@ describe('cedar directory', () => {
     await expect(cedar.photo('77')).rejects.toThrow('cedar: D4H is unreachable');
   });
 
+  it.each(['the token', 'the member', 'the rest of the answer'])('gives up when %s never comes, and asks again next time', async (stuck) => {
+    const fake = fakeCedar();
+    let hang = true;
+    const hanging = (async (input: string | URL, init?: RequestInit) => {
+      const isToken = String(input) === TOKEN_URL;
+      if (!hang || isToken !== (stuck === 'the token')) return fake.fetch(input, init);
+      const aborted = (fail: (reason: unknown) => void) => init!.signal!.addEventListener('abort', () => fail(init!.signal!.reason));
+      if (stuck === 'the rest of the answer') return new Response(new ReadableStream({ start: (stream) => aborted((reason) => stream.error(reason)) }));
+      return new Promise<Response>((_, reject) => aborted(reject));
+    }) as typeof fetch;
+    const cedar = new CedarDirectory({ url: CEDAR, tokenUrl: TOKEN_URL, clientId: 'sync', clientSecret: 'secret', source: 'kcsara', timeoutMs: 30, fetch: hanging });
+    await expect(cedar.lookup('kcsara:1234')).rejects.toThrow('cedar: no answer within 0.03 s');
+    hang = false;
+    expect(await cedar.lookup('kcsara:1234')).toBeDefined();
+  });
+
   it('keeps its token until near expiry, and gets a new one when cedar refuses it', async () => {
     const fake = fakeCedar({ tokens: ['expired', 't2'] });
     const cedar = directory(fake);

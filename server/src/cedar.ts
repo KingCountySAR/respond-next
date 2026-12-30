@@ -34,6 +34,8 @@ export interface CedarOptions {
   scope?: string;
   /** The person-ref source for cedar's members: the member provider's id. */
   source: string;
+  /** How long one request may take, with getting its token and reading the answer. Default `TIMEOUT_MS`. */
+  timeoutMs?: number;
   fetch?: typeof fetch;
 }
 
@@ -42,6 +44,8 @@ const D4H_STATUS_OPERATIONAL = 'OPERATIONAL';
 // cedar reloads from D4H every 5 minutes; members found by search are kept as long.
 const MEMBER_TTL_MS = 5 * 60 * 1000;
 const TOKEN_EARLY_MS = 60 * 1000;
+// Checking who someone is may wait on cedar: better to fail, and be asked again, than to hang.
+const TIMEOUT_MS = 10 * 1000;
 
 export class CedarError extends Error {
   constructor(
@@ -72,10 +76,11 @@ export class CedarDirectory implements MemberDirectory {
 
   async photo(memberId: string): Promise<MemberPhoto | undefined> {
     if (!/^\d+$/.test(memberId)) return undefined;
-    const res = await this.get(`/api/d4h/v3/members/${memberId}/image`);
-    if (res.status === 404) return undefined;
-    if (!res.ok) throw await this.failure(res);
-    return { data: new Uint8Array(await res.arrayBuffer()), contentType: res.headers.get('content-type') ?? 'application/octet-stream' };
+    return this.get(`/api/d4h/v3/members/${memberId}/image`, async (res) => {
+      if (res.status === 404) return undefined;
+      if (!res.ok) throw await this.failure(res);
+      return { data: new Uint8Array(await res.arrayBuffer()), contentType: res.headers.get('content-type') ?? 'application/octet-stream' };
+    });
   }
 
   async lookup(personRef: string): Promise<DirectoryMember | undefined> {
@@ -99,9 +104,11 @@ export class CedarDirectory implements MemberDirectory {
   private async member(key: string): Promise<CedarMember | null> {
     const cached = this.members.get(key);
     if (cached && cached.until > Date.now()) return cached.member;
-    const res = await this.get(`/api/v1/members/${encodeURIComponent(key)}`);
-    if (res.status !== 404 && !res.ok) throw await this.failure(res);
-    const member = res.status === 404 ? null : ((await res.json()) as CedarMember);
+    const member = await this.get(`/api/v1/members/${encodeURIComponent(key)}`, async (res) => {
+      if (res.status === 404) return null;
+      if (!res.ok) throw await this.failure(res);
+      return (await res.json()) as CedarMember;
+    });
     this.members.set(key, { member, until: Date.now() + MEMBER_TTL_MS });
     return member;
   }
@@ -122,27 +129,41 @@ export class CedarDirectory implements MemberDirectory {
   }
 
   private async json<T>(path: string): Promise<T> {
-    const res = await this.get(path);
-    if (!res.ok) throw await this.failure(res);
-    return (await res.json()) as T;
+    return this.get(path, async (res) => {
+      if (!res.ok) throw await this.failure(res);
+      return (await res.json()) as T;
+    });
   }
 
-  /** A GET with the bearer token, getting a new token once if cedar refuses the one held. */
-  private async get(path: string): Promise<Response> {
-    const send = async () => this.fetch(new URL(path, this.options.url), { headers: { Authorization: `Bearer ${await this.accessToken()}` } });
-    const res = await send();
-    if (res.status !== 401) return res;
-    this.token = undefined;
-    return send();
+  /**
+   * A GET with the bearer token, getting a new token once if cedar refuses the one held; `read` takes
+   * what's needed from the answer. All of it has `timeoutMs`.
+   */
+  private async get<T>(path: string, read: (res: Response) => Promise<T>): Promise<T> {
+    const timeoutMs = this.options.timeoutMs ?? TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const send = async () => this.fetch(new URL(path, this.options.url), { headers: { Authorization: `Bearer ${await this.accessToken(signal)}` }, signal });
+    try {
+      let res = await send();
+      if (res.status === 401) {
+        this.token = undefined;
+        res = await send();
+      }
+      return await read(res);
+    } catch (err) {
+      if (signal.aborted) throw new CedarError(`cedar: no answer within ${timeoutMs / 1000} s`, 504);
+      throw err;
+    }
   }
 
-  private async accessToken(): Promise<string> {
+  private async accessToken(signal: AbortSignal): Promise<string> {
     if (this.token && this.token.until > Date.now()) return this.token.value;
     const { clientId, clientSecret, scope = 'members.read d4h:members.read' } = this.options;
     const res = await this.fetch(this.options.tokenUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', Authorization: `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString('base64')}` },
       body: new URLSearchParams({ grant_type: 'client_credentials', scope }),
+      signal,
     });
     if (!res.ok) throw new CedarError(`cedar token: HTTP ${res.status}`, 502);
     const body = (await res.json()) as { access_token: string; expires_in?: number };

@@ -1,10 +1,11 @@
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import pg from 'pg';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ACCESS_CHANGED, PROTOCOL, randomId } from '@sync/core';
 import type { DevicesResponse, SessionResponse } from '@sync/domain';
 import { AccessCache, ACCESS_TTL_MS } from '../src/access';
+import type { SyncAppOptions } from '../src/app';
 import { MemoryGrantStore } from '../src/grants';
 import { FixtureDirectory, fixtureMembers } from '../src/members';
 import { MemberProviders } from '../src/memberProviders';
@@ -118,7 +119,7 @@ describe('trusted devices', () => {
  * A server whose member directory can change under it: Bo (kcsara:1, a manager through CRT's
  * Medical group) and Kai (kcsara:2), and a clock for the access cache.
  */
-function changingDirectory() {
+function changingDirectory(options: Partial<SyncAppOptions> = {}) {
   const seed = testSeed();
   seed.organizations[1]!.memberTiers = { Medical: 'manage' };
   seed.organizations[1]!.hostnames.push('127.0.0.1');
@@ -128,7 +129,7 @@ function changingDirectory() {
   const grants = new MemoryGrantStore();
   const clock = { now: Date.now() };
   const access = new AccessCache({ members, grants }, { now: () => clock.now });
-  const app = testApp({ organizations, members, grants, access });
+  const app = testApp({ organizations, members, grants, access, ...options });
   const bo = crt[0]!;
   return {
     ...app,
@@ -181,8 +182,8 @@ describe('access', () => {
 
 describe('open sync connections', () => {
   /** The server listening on 127.0.0.1 (one of CRT's hostnames here), and a connection for a session. */
-  async function listening() {
-    const server = changingDirectory();
+  async function listening(options?: Partial<SyncAppOptions>) {
+    const server = changingDirectory(options);
     const http = serve({ fetch: server.app.fetch, port: 0, hostname: '127.0.0.1' });
     server.injectWebSocket(http);
     await new Promise<void>((resolve) => (http.listening ? resolve() : http.once('listening', () => resolve())));
@@ -225,6 +226,36 @@ describe('open sync connections', () => {
       expect(await kaiAgain.closed).toBe(ACCESS_CHANGED);
       expect(kai.ws.readyState).toBe(WebSocket.OPEN);
       kai.ws.close();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('are logged as they open, close and are refused', async () => {
+    const lines: string[] = [];
+    const access = new AccessCache({});
+    const server = await listening({ syncLog: (line) => lines.push(line), access });
+    try {
+      const secret = await server.signIn('bo.okafor@crt.example.org');
+      const bo = await server.connect(secret);
+      bo.ws.close(4000, 'bye\nsync: forged');
+      await bo.closed;
+      await vi.waitFor(() => expect(lines).toHaveLength(2));
+      expect(lines[0]).toMatch(/^sync: kcsara:1 on 127\.0\.0\.1 \(.+\) connected$/);
+      expect(lines[1]).toMatch(/disconnected after 0 s: 4000 "bye\\nsync: forged"$/);
+
+      await expect(server.connect('no-such-session')).rejects.toBeDefined();
+      expect(lines[2]).toMatch(/^sync: refused on 127\.0\.0\.1 \(.+\) after \d+ ms: HTTP 401 Not signed in$/);
+
+      // The member directory doesn't answer.
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(access, 'of').mockRejectedValue(new Error('cedar: no answer within 10 s'));
+      await expect(server.connect(secret)).rejects.toBeDefined();
+      expect(lines[3]).toMatch(/: HTTP 500 cedar: no answer within 10 s$/);
+      expect(warn).toHaveBeenCalledWith("couldn't check kcsara:1's access on CRT, for /api/sync: cedar: no answer within 10 s");
+      warn.mockRestore();
+      error.mockRestore();
     } finally {
       await server.stop();
     }

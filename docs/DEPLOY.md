@@ -116,6 +116,10 @@ Commands with `node deploy.mjs` or `node hydra.mjs` run in the `../vm` repo (see
 In `/srv/kcsara/apps/respond/current`: `docker compose logs respond` (or `node deploy.mjs logs respond` from the vm
 repo).
 
+Each sync connection logs a line starting `sync:` when it opens and closes (who, which site, what device, how long it
+lasted, the close code), or when it is refused, and why. Failed access checks log `couldn't check ...'s access`. To
+trace a report that a site isn't updating, search for the person's ref; `node deploy.mjs logs -t respond` adds times.
+
 ## Running the build in Docker
 
 To try the build as the VM runs it, on a dev machine: `docker compose up` in `../vm` (Hydra and its `kcsara` network;
