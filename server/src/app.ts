@@ -4,6 +4,7 @@ import { createNodeWebSocket } from '@hono/node-ws';
 import { ACCESS_CHANGED, HIDDEN_VIEW, PROTOCOL, type Rec, type Viewer } from '@sync/core';
 import {
   ACTIVITY_ARCHIVE_ID,
+  ACTIVITY_LIST_ID,
   MEMBER_QUERY_MAX,
   activityOfScope,
   MEMBER_QUERY_MIN,
@@ -67,7 +68,7 @@ export interface SyncAppOptions {
   locations?: LocationCatalog;
   /** The ops dashboard's forecasts. */
   weather?: WeatherSource;
-  /** Sync connections opened, closed and refused, a line each, for the server log. */
+  /** Sync connections opened, closed and refused, and full syncs, a line each, for the server log. */
   syncLog?(line: string): void;
   /** Dev-only JSON view of an activity's server state. Leave unset in production. */
   debugActivity?(activityId: string, view: string): Promise<unknown>;
@@ -394,6 +395,10 @@ export function createSyncApp(hub: Hub, options: SyncAppOptions) {
             viewerIn: (activityId) => {
               const there = viewerOn(session, activityId);
               return there.tier === viewer.tier ? undefined : there;
+            },
+            // Every client has the list open, so it stands for the rest: a line each time, not one per activity.
+            onFullSync: (activityId, again) => {
+              if (activityId === ACTIVITY_LIST_ID) options.syncLog?.(`sync: ${who} ${again ? 'asked for a full sync' : 'started with no saved copy'}`);
             },
             send: (text) => {
               if (ws.readyState === 1) ws.send(text);

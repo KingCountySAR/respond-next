@@ -7,6 +7,11 @@ export interface HubConnection {
   readonly viewer: Viewer;
   /** Who they are on one activity when that isn't `viewer` (a grant there); undefined, by far the usual case, for `viewer`. */
   viewerIn?(activityId: string): Viewer | undefined;
+  /**
+   * The client asked for all of an activity, not what changed since its copy: it has none, or
+   * (`again`) it's already subscribed on this connection, and someone asked for a full sync.
+   */
+  onFullSync?(activityId: string, again: boolean): void;
   send(text: string): void;
   close(code: number, reason: string): void;
 }
@@ -188,6 +193,7 @@ export class Hub {
     // Any connection may open any activity, for now. One that doesn't exist gets an empty reset at
     // version 0, which tells the client so (or, for one being created, that its createActivity is
     // still to come); nothing is stored until a change applies.
+    if (since === 0) conn.transport.onFullSync?.(activityId, conn.activities.has(activityId));
     const viewer = conn.transport.viewerIn?.(activityId);
     const there: ActorConn = viewer ? { ...actorConn, viewer } : actorConn;
     conn.activities.set(activityId, there);

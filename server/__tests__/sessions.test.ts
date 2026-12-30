@@ -3,7 +3,7 @@ import { serve } from '@hono/node-server';
 import pg from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { ACCESS_CHANGED, PROTOCOL, randomId } from '@sync/core';
-import type { DevicesResponse, SessionResponse } from '@sync/domain';
+import { ACTIVITY_LIST_ID, type DevicesResponse, type SessionResponse } from '@sync/domain';
 import { AccessCache, ACCESS_TTL_MS } from '../src/access';
 import type { SyncAppOptions } from '../src/app';
 import { MemoryGrantStore } from '../src/grants';
@@ -226,6 +226,30 @@ describe('open sync connections', () => {
       expect(await kaiAgain.closed).toBe(ACCESS_CHANGED);
       expect(kai.ws.readyState).toBe(WebSocket.OPEN);
       kai.ws.close();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('are logged when they start with no copy, and when someone asks for a full sync', async () => {
+    const lines: string[] = [];
+    const server = await listening({ syncLog: (line) => lines.push(line) });
+    try {
+      const { ws, closed } = await server.connect(await server.signIn('bo.okafor@crt.example.org'));
+      const send = (msg: object) => ws.send(JSON.stringify(msg));
+      // New to an activity, as everyone is to each new mission: nothing to log.
+      send({ t: 'hello', clientId: 'c1', build: 'test', subs: [{ activityId: ACTIVITY_LIST_ID, since: 0 }, { activityId: 'a1', since: 0 }] });
+      await vi.waitFor(() => expect(lines).toHaveLength(2));
+      expect(lines[1]).toMatch(/^sync: kcsara:1 on 127\.0\.0\.1 \(.+\) started with no saved copy$/);
+      // Catching up isn't a full sync.
+      send({ t: 'sub', activityId: ACTIVITY_LIST_ID, since: 1 });
+      send({ t: 'sub', activityId: ACTIVITY_LIST_ID, since: 0 });
+      send({ t: 'sub', activityId: 'a1', since: 0 });
+      ws.close(4002, 'reconnect asked for');
+      await closed;
+      await vi.waitFor(() => expect(lines).toHaveLength(4));
+      expect(lines[2]).toMatch(/ asked for a full sync$/);
+      expect(lines[3]).toMatch(/: 4002 "reconnect asked for"$/);
     } finally {
       await server.stop();
     }

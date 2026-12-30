@@ -120,6 +120,13 @@ Each sync connection logs a line starting `sync:` when it opens and closes (who,
 lasted, the close code), or when it is refused, and why. Failed access checks log `couldn't check ...'s access`. To
 trace a report that a site isn't updating, search for the person's ref; `node deploy.mjs logs -t respond` adds times.
 
+These say someone may be having trouble without reporting it:
+
+- `asked for a full sync`: they pressed Refresh everything in the connection menu
+- `4002 "reconnect asked for"`: they pressed Reconnect there
+- `started with no saved copy`: a new device or browser, or their tier changed. Often, for the same person and device:
+  the browser is clearing its storage
+
 ## Running the build in Docker
 
 To try the build as the VM runs it, on a dev machine: `docker compose up` in `../vm` (Hydra and its `kcsara` network;
