@@ -10,7 +10,8 @@ export interface TransportHandlers {
 export interface Transport {
   open(handlers: TransportHandlers): void;
   send(text: string): void;
-  close(): void;
+  /** `code` and `reason` are for the server, when there's something to tell it. */
+  close(code?: number, reason?: string): void;
 }
 
 export class WebSocketTransport implements Transport {
@@ -40,7 +41,7 @@ export class WebSocketTransport implements Transport {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(text);
   }
 
-  close(): void {
-    this.ws?.close();
+  close(code?: number, reason?: string): void {
+    this.ws?.close(code, reason);
   }
 }

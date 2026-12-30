@@ -43,6 +43,9 @@ export interface RecRef {
  */
 export const ACCESS_CHANGED = 4001;
 
+/** The close code when the person asked their client to reconnect, so the server's log can tell. */
+export const RECONNECT_ASKED = 4002;
+
 /** Messages from server to client. `view`: the view key the records are projected for. */
 export type ServerMessage =
   | {

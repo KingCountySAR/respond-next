@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { cleanup, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { activityArgs } from '../../packages/domain/__tests__/helpers';
-import { syncedLabel } from '../src/shell/ToolbarPage';
+import { syncedLabel } from '../src/shell/ConnectionMenu';
 import { ACTIVITY, TITLE, serverWithActivity, signIn } from './app';
 
 let server: Awaited<ReturnType<typeof serverWithActivity>>;
@@ -44,6 +44,32 @@ describe('the offline copy', () => {
     const label = await screen.findByLabelText(/^As of/);
     expect(label.textContent).toMatch(/\d:\d\d/);
     expect(label.closest('[title]')?.getAttribute('title')).toMatch(/^Offline\. Showing what was known at \d/);
+  });
+});
+
+describe('the connection menu', () => {
+  it('refreshes everything while connected, and says when it has', async () => {
+    server.renderApp('/');
+    await signIn('Dana Field', 'kcsara:7');
+    fireEvent.click(await screen.findByTitle('Connected'));
+    const refresh = await screen.findByRole('menuitem', { name: 'Refresh everything' });
+    // Not the status above it.
+    await waitFor(() => expect(document.activeElement).toBe(refresh));
+    fireEvent.click(refresh);
+    expect(await screen.findByText(/^Refreshed at \d/)).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Refresh everything' }).getAttribute('aria-disabled')).toBeNull();
+  });
+
+  it('offers to try again when offline, rather than wait', async () => {
+    server.renderApp('/');
+    await signIn('Dana Field', 'kcsara:7');
+    fireEvent.click(await screen.findByTitle('Connected'));
+    server.net.cut(1);
+    const retry = await screen.findByRole('menuitem', { name: 'Try again now' });
+    expect(screen.queryByRole('menuitem', { name: 'Refresh everything' })).toBeNull();
+    server.net.restore(1);
+    fireEvent.click(retry);
+    expect(await screen.findByRole('menuitem', { name: 'Reconnect' }, { timeout: 400 })).toBeTruthy(); // the first automatic retry is after 500 ms or more
   });
 });
 

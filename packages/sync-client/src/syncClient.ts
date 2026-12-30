@@ -1,6 +1,7 @@
 import {
   ClientActivityState,
   ClockSync,
+  RECONNECT_ASKED,
   Rejection,
   decode,
   encode,
@@ -43,6 +44,8 @@ export interface SyncStatus {
    * connected.
    */
   syncedAt: number | undefined;
+  /** Whether a `resync` is still waiting for some of its activities. */
+  resyncing: boolean;
 }
 
 export interface RejectionNotice {
@@ -124,12 +127,14 @@ export class SyncClient<D extends MutationDef = MutationDef> {
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly dirty = new Set<string>();
+  /** Activities asked for from scratch and not yet answered, on this connection or the next. */
+  private readonly resyncs = new Set<string>();
   private pingN = 0;
   private readonly pingsSent = new Map<number, number>();
   private lastHeard = 0;
   private syncedAt: number | undefined;
   private syncedSavedAt = 0;
-  private currentStatus: SyncStatus = { state: 'offline', rtt: undefined, clockOffset: 0, pending: 0, syncedAt: undefined };
+  private currentStatus: SyncStatus = { state: 'offline', rtt: undefined, clockOffset: 0, pending: 0, syncedAt: undefined, resyncing: false };
 
   constructor(private readonly opts: SyncClientOptions<D>) {
     this.persistence = opts.persistence ?? new MemoryPersistence();
@@ -192,6 +197,35 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     this.connect();
   }
 
+  /**
+   * Starts a new connection now, dropping any there is: for someone who thinks theirs is stuck,
+   * connected or connecting.
+   */
+  reconnect(): void {
+    if (this.stopped) return;
+    clearTimeout(this.reconnectTimer);
+    this.attempt = 0;
+    this.dropConnection(RECONNECT_ASKED, 'reconnect asked for');
+    this.connect();
+  }
+
+  /**
+   * Gets every open activity from the server from scratch, rather than what changed since the copy
+   * here: for someone who thinks theirs is wrong. Changes not yet sent are kept. Not connected, it
+   * happens on connecting. `status.resyncing` says when it's done.
+   */
+  resync(): void {
+    for (const [activityId, e] of this.activities) {
+      if (!e.live) {
+        void this.download(activityId);
+        continue;
+      }
+      this.resyncs.add(activityId);
+      if (this.connState === 'live') this.send({ t: 'sub', activityId, since: 0, view: e.state.view });
+    }
+    this.updateStatus();
+  }
+
   /** Opens an activity, live unless `options.live` is false. Opening one that's open not live, live, makes it live. */
   async open(activityId: string, options: OpenOptions = {}): Promise<void> {
     const wantLive = options.live ?? true;
@@ -243,6 +277,7 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     const e = this.activities.get(activityId);
     if (!e) return;
     this.activities.delete(activityId);
+    this.resyncs.delete(activityId);
     if (e.live && this.connState === 'live') this.send({ t: 'unsub', activityId });
     this.updateStatus();
   }
@@ -359,7 +394,7 @@ export class SyncClient<D extends MutationDef = MutationDef> {
           .filter(([, e]) => e.live)
           .map(([activityId, e]) => {
             e.pushedUpTo = 0; // resend everything pending; the server skips what it already has
-            return { activityId, since: e.state.version, view: e.state.view };
+            return { activityId, since: this.resyncs.has(activityId) ? 0 : e.state.version, view: e.state.view };
           });
         this.send({ t: 'hello', clientId: this.clientId, build: this.opts.build ?? 'dev', subs });
         this.setConnState('live');
@@ -381,12 +416,12 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     });
   }
 
-  private dropConnection(): void {
+  private dropConnection(code?: number, reason?: string): void {
     if (this.connState === 'live') this.saveMeta();
     clearInterval(this.pingTimer);
     const t = this.transport;
     this.transport = undefined;
-    t?.close();
+    t?.close(code, reason);
     this.pingsSent.clear();
     this.setConnState('offline');
   }
@@ -428,6 +463,7 @@ export class SyncClient<D extends MutationDef = MutationDef> {
         const e = this.activities.get(msg.activityId);
         if (!e) break;
         e.state.applyReset(msg);
+        this.resyncs.delete(msg.activityId);
         this.seenMutationId(msg.lastMutationId);
         this.changed(msg.activityId);
         break;
@@ -527,9 +563,9 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     let pending = 0;
     for (const e of this.activities.values()) pending += e.state.pending.length;
     const syncedAt = this.connState === 'live' ? undefined : this.syncedAt;
-    const next: SyncStatus = { state: this.connState, rtt: this.clock.rtt, clockOffset: Math.round(this.clock.offset), pending, syncedAt };
+    const next: SyncStatus = { state: this.connState, rtt: this.clock.rtt, clockOffset: Math.round(this.clock.offset), pending, syncedAt, resyncing: this.resyncs.size > 0 };
     const cur = this.currentStatus;
-    if (cur.state === next.state && cur.rtt === next.rtt && cur.clockOffset === next.clockOffset && cur.pending === next.pending && cur.syncedAt === next.syncedAt) return;
+    if (cur.state === next.state && cur.rtt === next.rtt && cur.clockOffset === next.clockOffset && cur.pending === next.pending && cur.syncedAt === next.syncedAt && cur.resyncing === next.resyncing) return;
     this.currentStatus = next;
     for (const l of this.statusListeners) l();
   }

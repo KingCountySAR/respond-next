@@ -84,3 +84,50 @@ describe('the offline copy', () => {
     expect(saved).toBeGreaterThan(Date.now() - 5_000);
   });
 });
+
+describe('a full sync', () => {
+  /** A copy with something missing, though it says it's at the latest version. */
+  async function damaged() {
+    const s = setup();
+    const first = s.client();
+    await first.start();
+    await first.open('a1');
+    first.mutate('a1', 'createActivity', activityArgs({ title: 'Lost hiker' }));
+    await until(() => first.status.state === 'live' && first.status.pending === 0);
+    first.stop();
+    const saved = (await s.persistence.loadActivity('a1'))!;
+    await s.persistence.saveActivity('a1', { ...saved, confirmed: [] });
+    const c = s.client();
+    await c.start();
+    await c.open('a1');
+    await until(() => c.status.state === 'live' && c.status.rtt !== undefined);
+    const count = () => [...c.snapshot('a1').all()].length;
+    expect(count()).toBe(0); // catching up doesn't mend it
+    return { ...s, c, count, whole: saved.confirmed.length };
+  }
+
+  it('replaces the copy with the server’s', async () => {
+    const { c, count, whole } = await damaged();
+    c.resync();
+    expect(c.status.resyncing).toBe(true);
+    await until(() => !c.status.resyncing);
+    expect(count()).toBe(whole);
+  });
+
+  it('happens on the next connection when this one drops first, and keeps changes not yet sent', async () => {
+    const { net, c } = await damaged();
+    net.cut(0);
+    await until(() => c.status.state !== 'live');
+    c.resync();
+    await c.open('a2');
+    c.mutate('a2', 'createActivity', activityArgs({ title: 'Made offline' }));
+    c.resync();
+    expect(c.status).toMatchObject({ resyncing: true, pending: 1 });
+    net.restore(0);
+    c.reconnect();
+    await until(() => !c.status.resyncing && c.status.pending === 0);
+    expect(c.snapshot('a1').version).toBe(1);
+    expect([...c.snapshot('a1').all()].length).toBeGreaterThan(0);
+    expect(c.snapshot('a2').version).toBe(1);
+  });
+});
