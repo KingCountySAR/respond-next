@@ -3,6 +3,7 @@
  * SyncClient and routes to the sections. Sections only see the shell through the hooks exported here
  * and from `./sync`, `./auth` and `./ActivityLayout`.
  */
+import { Button, Snackbar } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
 import { LocalizationProvider } from '@mui/x-date-pickers';
 import { AdapterDateFns } from '@mui/x-date-pickers/AdapterDateFns';
@@ -16,6 +17,7 @@ import { DialogProvider } from './dialogs';
 import { LoginPanel } from './LoginPanel';
 import { PreferencesProvider } from './preferences';
 import { AppRoutes } from './routes';
+import { applyUpdate, useUpdateReady } from './serviceWorker';
 import { SyncProvider, type SyncOptions } from './sync';
 import { buildTheme } from './theme';
 
@@ -37,10 +39,38 @@ function setMetaThemeColor(color: string) {
   meta.content = color;
 }
 
-async function fetchBootstrap(): Promise<BootstrapResponse> {
-  const res = await fetch('/api/bootstrap');
-  if (!res.ok) throw new Error(`bootstrap: HTTP ${res.status}`);
-  return (await res.json()) as BootstrapResponse;
+const BOOTSTRAP_KEY = 'bootstrap';
+/** How long to wait for the server's site config when there's a copy to start with. */
+const BOOTSTRAP_PATIENCE_MS = 3000;
+
+/**
+ * The site's config. A copy is kept so the app opens offline, or at once on a poor connection: with
+ * one, the server gets `BOOTSTRAP_PATIENCE_MS`, and a later answer is kept for next time.
+ */
+export async function fetchBootstrap(): Promise<BootstrapResponse> {
+  let kept: BootstrapResponse | undefined;
+  try {
+    const raw = localStorage.getItem(BOOTSTRAP_KEY);
+    kept = raw ? (JSON.parse(raw) as BootstrapResponse) : undefined;
+  } catch {
+    kept = undefined;
+  }
+  const fresh = (async () => {
+    const res = await fetch('/api/bootstrap');
+    if (!res.ok) throw new Error(`bootstrap: HTTP ${res.status}`);
+    const boot = (await res.json()) as BootstrapResponse;
+    try {
+      localStorage.setItem(BOOTSTRAP_KEY, JSON.stringify(boot));
+    } catch {
+      // Private windows can refuse storage: there's no copy for next time.
+    }
+    return boot;
+  })();
+  if (!kept) return fresh;
+  const copy = kept;
+  fresh.catch(() => {});
+  if (!navigator.onLine) return copy;
+  return Promise.race([fresh.catch(() => copy), new Promise<BootstrapResponse>((resolve) => setTimeout(() => resolve(copy), BOOTSTRAP_PATIENCE_MS))]);
 }
 
 export interface AppProps {
@@ -82,12 +112,29 @@ export function App({ bootstrap = fetchBootstrap, sync, api = fetchApi }: AppPro
                     <AppRoutes />
                   </DialogProvider>
                 </MainGate>
+                <UpdatePrompt />
               </AuthProvider>
             </PreferencesProvider>
           </LocalizationProvider>
         </Themed>
       </ApiProvider>
     </SiteContext.Provider>
+  );
+}
+
+/** A new version of the app is ready: reloading into it is theirs to choose, not to happen mid-task. */
+function UpdatePrompt() {
+  const ready = useUpdateReady();
+  return (
+    <Snackbar
+      open={ready}
+      message="A new version of Respond is ready"
+      action={
+        <Button color="inherit" size="small" onClick={applyUpdate}>
+          Reload
+        </Button>
+      }
+    />
   );
 }
 

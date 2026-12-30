@@ -27,6 +27,8 @@ const FLUSH_DELAY_MS = 50;
 const PERSIST_DELAY_MS = 250;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
+/** While connected, how often the time it was last up to date is saved, in case the page is killed. */
+const SYNCED_SAVE_MS = 60_000;
 
 export type ConnectionState = 'offline' | 'connecting' | 'live';
 
@@ -35,6 +37,12 @@ export interface SyncStatus {
   rtt: number | undefined;
   clockOffset: number;
   pending: number;
+  /**
+   * Not connected: when it last knew it was up to date (its last pong, which comes after whatever
+   * the server sent before it), kept across restarts; undefined if it never has been. Undefined while
+   * connected.
+   */
+  syncedAt: number | undefined;
 }
 
 export interface RejectionNotice {
@@ -119,7 +127,9 @@ export class SyncClient<D extends MutationDef = MutationDef> {
   private pingN = 0;
   private readonly pingsSent = new Map<number, number>();
   private lastHeard = 0;
-  private currentStatus: SyncStatus = { state: 'offline', rtt: undefined, clockOffset: 0, pending: 0 };
+  private syncedAt: number | undefined;
+  private syncedSavedAt = 0;
+  private currentStatus: SyncStatus = { state: 'offline', rtt: undefined, clockOffset: 0, pending: 0, syncedAt: undefined };
 
   constructor(private readonly opts: SyncClientOptions<D>) {
     this.persistence = opts.persistence ?? new MemoryPersistence();
@@ -164,6 +174,15 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     clearTimeout(this.reconnectTimer);
     this.dropConnection();
     this.flushPersist();
+  }
+
+  /**
+   * Saves now what would otherwise be saved shortly: for when the page is hidden, after which it may
+   * be frozen or killed without warning.
+   */
+  saveNow(): void {
+    this.flushPersist();
+    this.saveMeta();
   }
 
   /** Reconnect now instead of waiting out the backoff, e.g. when the browser reports it's online. */
@@ -286,7 +305,7 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     this.nextMutationId += 1;
     if (!e.live) this.goLive(activityId);
     // Saved right away: reusing an id after a crash would make the server drop the change as a duplicate.
-    void this.persistence.saveMeta({ clientId: this.clientId, nextMutationId: this.nextMutationId });
+    this.saveMeta();
     this.changed(activityId);
     this.scheduleFlush();
     return m;
@@ -321,7 +340,9 @@ export class SyncClient<D extends MutationDef = MutationDef> {
     const meta = await this.persistence.loadMeta();
     this.clientId = meta?.clientId ?? randomId();
     this.nextMutationId = meta?.nextMutationId ?? 1;
+    this.syncedAt = meta?.syncedAt;
     if (!meta) await this.persistence.saveMeta({ clientId: this.clientId, nextMutationId: this.nextMutationId });
+    this.updateStatus();
   }
 
   private connect(): void {
@@ -361,6 +382,7 @@ export class SyncClient<D extends MutationDef = MutationDef> {
   }
 
   private dropConnection(): void {
+    if (this.connState === 'live') this.saveMeta();
     clearInterval(this.pingTimer);
     const t = this.transport;
     this.transport = undefined;
@@ -396,6 +418,8 @@ export class SyncClient<D extends MutationDef = MutationDef> {
         if (sentAt !== undefined) {
           this.pingsSent.delete(msg.n);
           this.clock.sample(sentAt, Date.now(), msg.serverTime);
+          this.syncedAt = Date.now();
+          if (this.syncedAt - this.syncedSavedAt >= SYNCED_SAVE_MS) this.saveMeta();
           this.updateStatus();
         }
         break;
@@ -440,7 +464,12 @@ export class SyncClient<D extends MutationDef = MutationDef> {
   private seenMutationId(id: number): void {
     if (id < this.nextMutationId) return;
     this.nextMutationId = id + 1;
-    void this.persistence.saveMeta({ clientId: this.clientId, nextMutationId: this.nextMutationId });
+    this.saveMeta();
+  }
+
+  private saveMeta(): void {
+    if (this.syncedAt !== undefined) this.syncedSavedAt = this.syncedAt;
+    void this.persistence.saveMeta({ clientId: this.clientId, nextMutationId: this.nextMutationId, syncedAt: this.syncedAt });
   }
 
   private send(msg: ClientMessage): void {
@@ -497,9 +526,10 @@ export class SyncClient<D extends MutationDef = MutationDef> {
   private updateStatus(): void {
     let pending = 0;
     for (const e of this.activities.values()) pending += e.state.pending.length;
-    const next: SyncStatus = { state: this.connState, rtt: this.clock.rtt, clockOffset: Math.round(this.clock.offset), pending };
+    const syncedAt = this.connState === 'live' ? undefined : this.syncedAt;
+    const next: SyncStatus = { state: this.connState, rtt: this.clock.rtt, clockOffset: Math.round(this.clock.offset), pending, syncedAt };
     const cur = this.currentStatus;
-    if (cur.state === next.state && cur.rtt === next.rtt && cur.clockOffset === next.clockOffset && cur.pending === next.pending) return;
+    if (cur.state === next.state && cur.rtt === next.rtt && cur.clockOffset === next.clockOffset && cur.pending === next.pending && cur.syncedAt === next.syncedAt) return;
     this.currentStatus = next;
     for (const l of this.statusListeners) l();
   }
